@@ -17,6 +17,7 @@ import { useUnidade } from '@/contexts/UnidadeContext';
 import { QuickOrderDialog } from '@/components/fornecedores/QuickOrderDialog';
 import { ChangeUnitDialog } from '@/components/inventario/ChangeUnitDialog';
 import { converterLinhaParaBase, detectarEmbalagem, isUnidadeBase } from '@/lib/embalagem';
+import { custoEfetivo, destinoDaLinha, somarEntrada, type Saldo } from '@/lib/entrada-fatura';
 import { imagensFatura, isFaturaPdf, lerPaginasFatura, validarFatura } from '@/lib/fatura-documento';
 
 type Produto = {
@@ -422,109 +423,88 @@ export default function Inventario() {
       }
     }
 
+    // Saldos acumulados nesta confirmação: `produtos` não se atualiza a meio do ciclo,
+    // por isso duas linhas para o mesmo artigo têm de somar sobre o saldo já gravado.
+    const saldos = new Map<string, Saldo>();
+    const novosCriados = new Map<string, Produto>();
+    const falhas: string[] = [];
+
     for (const rawItem of selected) {
       let item = rawItem;
       const fornecedorId = item.fornecedor ? supplierCache[item.fornecedor.trim().toLowerCase()] || null : null;
-      // Converte embalagens (ex.: saco 5KG) para a unidade do produto (kg/L)
-      const aplicarConversao = (prod: { nome: string; unidade: string }) => {
-        const c = converterLinhaParaBase(prod, item);
+      const destino = destinoDaLinha(item);
+      const criadoNestaFatura = destino.tipo === 'novo' ? novosCriados.get(destino.chave) : undefined;
+      const produto = destino.tipo === 'existente'
+        ? produtos.find(p => p.id === destino.produtoId)
+        : criadoNestaFatura;
+
+      if (produto) {
+        // Converte embalagens (ex.: saco 5KG) para a unidade do produto (kg/L)
+        const c = converterLinhaParaBase(produto, item);
         if (c) item = { ...item, quantidade: c.quantidade, custo_unitario: c.custo_unitario };
-      };
+        const custo = custoEfetivo(item);
+        const saldo = somarEntrada(
+          saldos.get(produto.id) ?? { stock_atual: produto.stock_atual, custo_medio: produto.custo_medio },
+          item.quantidade,
+          custo,
+        );
+        saldos.set(produto.id, saldo);
+        const updatePayload: any = { ...saldo };
+        if (fornecedorId && !produto.fornecedor_id) updatePayload.fornecedor_id = fornecedorId;
+        await supabase.from('produtos').update(updatePayload).eq('id', produto.id);
+        const motivoBase = criadoNestaFatura ? 'Fatura OCR - Novo produto' : 'Fatura OCR';
+        await supabase.from('movimentacoes').insert({
+          produto_id: produto.id, tipo: 'entrada', quantidade: item.quantidade,
+          custo_unitario: custo, motivo: item.desconto > 0 ? `${motivoBase} (desc. -€${item.desconto.toFixed(2)})` : motivoBase,
+          fornecedor_id: fornecedorId, unidade_id: unidadeId,
+        });
 
-      if (item.produto_id) {
-        const produto = produtos.find(p => p.id === item.produto_id);
-        if (produto) aplicarConversao(produto);
-        if (produto) {
-          const effectiveCost = item.quantidade > 0 ? (item.custo_unitario * item.quantidade - item.desconto) / item.quantidade : item.custo_unitario;
-          const newStock = parseFloat((produto.stock_atual + item.quantidade).toFixed(2));
-          const totalCost = produto.custo_medio * produto.stock_atual + effectiveCost * item.quantidade;
-          const newCustoMedio = parseFloat((newStock > 0 ? totalCost / newStock : effectiveCost).toFixed(4));
-          const updatePayload: any = { stock_atual: newStock, custo_medio: newCustoMedio };
-          if (fornecedorId && !produto.fornecedor_id) updatePayload.fornecedor_id = fornecedorId;
-          await supabase.from('produtos').update(updatePayload).eq('id', item.produto_id);
-          await supabase.from('movimentacoes').insert({
-            produto_id: item.produto_id, tipo: 'entrada', quantidade: item.quantidade,
-            custo_unitario: effectiveCost, motivo: item.desconto > 0 ? `Fatura OCR (desc. -€${item.desconto.toFixed(2)})` : 'Fatura OCR',
-            fornecedor_id: fornecedorId, unidade_id: unidadeId,
-          });
-
-          // Save alias when item name differs from product name (manual association)
-          if (item.nome && normalizeStr(item.nome) !== normalizeStr(produto.nome)) {
-            const { data: existingAlias } = await supabase.from('produto_aliases').select('id')
-              .ilike('alias_nome', item.nome).eq('produto_id', item.produto_id).limit(1);
-            if (!existingAlias?.length) {
-              await supabase.from('produto_aliases').insert({
-                produto_id: item.produto_id,
-                alias_nome: item.nome,
-                fornecedor_id: fornecedorId,
-              });
-            }
-          }
-        }
-      } else {
-        let existingProd = item.sku
-          ? produtos.find(p => p.sku && p.sku.toLowerCase() === item.sku.toLowerCase())
-          : null;
-        if (!existingProd && fornecedorId) {
-          existingProd = produtos.find(p => p.nome.toLowerCase() === item.nome.toLowerCase() && p.fornecedor_id === fornecedorId);
-        }
-        if (!existingProd) {
-          const { data: aliasMatch } = await supabase.from('produto_aliases' as any).select('produto_id')
-            .ilike('alias_nome', item.nome).limit(1);
-          if (aliasMatch?.[0]) {
-            existingProd = produtos.find(p => p.id === (aliasMatch[0] as any).produto_id) || null;
-          }
-        }
-        if (!existingProd) {
-          let bestScore = 0;
-          for (const p of produtos) {
-            const score = similarity(item.nome, p.nome);
-            if (score > bestScore && score >= FUZZY_THRESHOLD) {
-              bestScore = score;
-              existingProd = p;
-            }
-          }
-        }
-
-        let novaUnidade = item.unidade;
-        if (existingProd) {
-          aplicarConversao(existingProd);
-        } else if (!isUnidadeBase(item.unidade)) {
-          const emb = detectarEmbalagem(item.nome);
-          if (emb) {
-            novaUnidade = emb.unidade;
-            item = { ...item, quantidade: item.quantidade * emb.fator, custo_unitario: item.custo_unitario / emb.fator };
-          }
-        }
-        const effectiveCost2 = item.quantidade > 0 ? (item.custo_unitario * item.quantidade - item.desconto) / item.quantidade : item.custo_unitario;
-        if (existingProd) {
-          const newStock = parseFloat((existingProd.stock_atual + item.quantidade).toFixed(2));
-          const totalCost = existingProd.custo_medio * existingProd.stock_atual + effectiveCost2 * item.quantidade;
-          const newCustoMedio = parseFloat((newStock > 0 ? totalCost / newStock : effectiveCost2).toFixed(4));
-          const updatePayload: any = { stock_atual: newStock, custo_medio: newCustoMedio };
-          if (item.sku && !existingProd.sku) updatePayload.sku = item.sku;
-          if (fornecedorId && !existingProd.fornecedor_id) updatePayload.fornecedor_id = fornecedorId;
-          await supabase.from('produtos').update(updatePayload).eq('id', existingProd.id);
-          await supabase.from('movimentacoes').insert({
-            produto_id: existingProd.id, tipo: 'entrada', quantidade: item.quantidade,
-            custo_unitario: effectiveCost2, motivo: item.desconto > 0 ? `Fatura OCR (desc. -€${item.desconto.toFixed(2)})` : 'Fatura OCR',
-            fornecedor_id: fornecedorId, unidade_id: unidadeId,
-          });
-        } else {
-          const { data: newProd } = await supabase.from('produtos').insert({
-            nome: item.nome, unidade: novaUnidade, stock_atual: item.quantidade,
-            custo_medio: effectiveCost2, sku: item.sku,
-            fornecedor_id: fornecedorId,
-          }).select().single();
-          if (newProd) {
-            await supabase.from('movimentacoes').insert({
-              produto_id: newProd.id, tipo: 'entrada', quantidade: item.quantidade,
-              custo_unitario: effectiveCost2, motivo: item.desconto > 0 ? `Fatura OCR - Novo produto (desc. -€${item.desconto.toFixed(2)})` : 'Fatura OCR - Novo produto',
-              fornecedor_id: fornecedorId, unidade_id: unidadeId,
+        // Guarda o nome da fatura como alias só quando o artigo foi associado a um produto existente
+        if (destino.tipo === 'existente' && item.nome && normalizeStr(item.nome) !== normalizeStr(produto.nome)) {
+          const { data: existingAlias } = await supabase.from('produto_aliases').select('id')
+            .ilike('alias_nome', item.nome).eq('produto_id', produto.id).limit(1);
+          if (!existingAlias?.length) {
+            await supabase.from('produto_aliases').insert({
+              produto_id: produto.id,
+              alias_nome: item.nome,
+              fornecedor_id: fornecedorId,
             });
           }
         }
+        continue;
       }
+      if (destino.tipo === 'existente') {
+        falhas.push(item.nome);
+        continue;
+      }
+
+      // "Criar novo": cria sempre um produto novo, sem procurar artigos parecidos.
+      let novaUnidade = item.unidade;
+      if (!isUnidadeBase(item.unidade)) {
+        const emb = detectarEmbalagem(item.nome);
+        if (emb) {
+          novaUnidade = emb.unidade;
+          item = { ...item, quantidade: item.quantidade * emb.fator, custo_unitario: item.custo_unitario / emb.fator };
+        }
+      }
+      const custoNovo = custoEfetivo(item);
+      const { data: newProd, error: newProdError } = await supabase.from('produtos').insert({
+        nome: item.nome, unidade: novaUnidade, stock_atual: item.quantidade,
+        custo_medio: custoNovo, sku: item.sku,
+        fornecedor_id: fornecedorId,
+      }).select().single();
+      if (newProdError || !newProd) {
+        console.error(newProdError);
+        falhas.push(item.nome);
+        continue;
+      }
+      novosCriados.set(destino.chave, newProd as Produto);
+      saldos.set(newProd.id, { stock_atual: item.quantidade, custo_medio: custoNovo });
+      await supabase.from('movimentacoes').insert({
+        produto_id: newProd.id, tipo: 'entrada', quantidade: item.quantidade,
+        custo_unitario: custoNovo, motivo: item.desconto > 0 ? `Fatura OCR - Novo produto (desc. -€${item.desconto.toFixed(2)})` : 'Fatura OCR - Novo produto',
+        fornecedor_id: fornecedorId, unidade_id: unidadeId,
+      });
     }
     const hashParts = [invoiceMeta.numero_fatura, invoiceMeta.data_fatura, invoiceMeta.fornecedor_nome].filter(Boolean).map(s => s!.trim().toLowerCase());
     const hashStr = hashParts.join('|');
@@ -538,7 +518,10 @@ export default function Inventario() {
       });
     }
 
-    toast({ title: `${selected.length} itens registados com sucesso` });
+    if (falhas.length) {
+      toast({ title: `${falhas.length} artigo(s) não foram registados`, description: falhas.join(', '), variant: 'destructive' });
+    }
+    toast({ title: `${selected.length - falhas.length} itens registados com sucesso` });
     for (const item of selected) {
       await log('Entrada stock (OCR)', 'Inventário', `${item.nome} +${item.quantidade} ${item.unidade}`, { produto_id: item.produto_id, quantidade: item.quantidade, custo_unitario: item.custo_unitario });
     }

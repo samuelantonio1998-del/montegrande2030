@@ -17,6 +17,7 @@ import { useUnidade } from '@/contexts/UnidadeContext';
 import { QuickOrderDialog } from '@/components/fornecedores/QuickOrderDialog';
 import { ChangeUnitDialog } from '@/components/inventario/ChangeUnitDialog';
 import { converterLinhaParaBase, detectarEmbalagem, isUnidadeBase } from '@/lib/embalagem';
+import { imagensFatura, isFaturaPdf, lerPaginasFatura, validarFatura } from '@/lib/fatura-documento';
 
 type Produto = {
   id: string;
@@ -151,6 +152,8 @@ export default function Inventario() {
   const [invoiceMeta, setInvoiceMeta] = useState<InvoiceMeta>({ numero_fatura: null, data_fatura: null, fornecedor_nome: null });
   const [duplicateWarning, setDuplicateWarning] = useState<{ found: boolean; created_at?: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const documentInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
 
   // Manual entry state
   const [showManualEntry, setShowManualEntry] = useState(false);
@@ -261,6 +264,10 @@ export default function Inventario() {
 
   // Step 1: File selected → show preview
   const handleFileSelected = (file: File) => {
+    try { validarFatura(file); } catch (error) {
+      toast({ title: 'Ficheiro inválido', description: (error as Error).message, variant: 'destructive' });
+      return;
+    }
     const url = URL.createObjectURL(file);
     setPreviewUrl(url);
     setPreviewFile(file);
@@ -281,30 +288,24 @@ export default function Inventario() {
     }, 400);
 
     try {
-      const reader = new FileReader();
-      const base64 = await new Promise<string>((resolve) => {
-        reader.onload = () => {
-          const result = reader.result as string;
-          resolve(result.split(',')[1]);
-        };
-        reader.readAsDataURL(previewFile);
-      });
-
       const catalogo = produtos.map(p => ({
         id: p.id,
         nome: p.nome,
         sku: p.sku ?? null,
         unidade: p.unidade ?? null,
       }));
-      const { data, error } = await supabase.functions.invoke('scan-invoice', {
-        body: { imageBase64: base64, catalogo },
+      const data = await lerPaginasFatura(imagensFatura(previewFile), async (imageBase64) => {
+        const { data, error } = await supabase.functions.invoke('scan-invoice', {
+          body: { imageBase64, catalogo },
+        });
+        if (error) throw error;
+        if (data?.error) throw new Error(data.error);
+        return data;
       });
 
 
       clearInterval(progressInterval);
       setProcessingProgress(100);
-
-      if (error) throw error;
 
       const meta: InvoiceMeta = {
         numero_fatura: data.numero_fatura || null,
@@ -556,6 +557,7 @@ export default function Inventario() {
     setInvoiceMeta({ numero_fatura: null, data_fatura: null, fornecedor_nome: null });
     setDuplicateWarning(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
+    if (documentInputRef.current) documentInputRef.current.value = '';
   };
 
   const updateScannedItem = (index: number, field: keyof ScannedItem, value: any) => {
@@ -781,6 +783,18 @@ export default function Inventario() {
                   <Plus className="h-5 w-5 mr-2" />
                   Entrada Manual
                 </Button>
+                <Button variant="outline" size="lg" className="h-auto py-4 px-6" onClick={() => documentInputRef.current?.click()}>
+                  <Upload className="h-5 w-5 mr-2" />
+                  Carregar PDF ou imagem
+                </Button>
+                <input
+                  ref={documentInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf,image/*"
+                  aria-label="Carregar fatura PDF ou imagem"
+                  className="hidden"
+                  onChange={(e) => e.target.files?.[0] && handleFileSelected(e.target.files[0])}
+                />
               </motion.div>
             )}
 
@@ -803,16 +817,24 @@ export default function Inventario() {
                 </div>
                 <div className="p-4 space-y-4">
                   <div className="relative rounded-lg overflow-hidden bg-muted flex items-center justify-center max-h-[400px]">
-                    <img
+                    {previewFile && isFaturaPdf(previewFile) ? (
+                      <div className="w-full p-4 space-y-2">
+                        <p className="text-sm font-medium break-all">{previewFile.name}</p>
+                        <p className="text-xs text-muted-foreground">PDF · Todas as páginas serão lidas (máximo 10 páginas e 15 MB).</p>
+                        <object data={previewUrl} type="application/pdf" className="w-full h-64" aria-label="Pré-visualização da fatura PDF">
+                          <p className="text-sm text-muted-foreground">PDF pronto para processar. A pré-visualização não está disponível neste dispositivo.</p>
+                        </object>
+                      </div>
+                    ) : <img
                       src={previewUrl}
                       alt="Pré-visualização da fatura"
                       className="max-h-[400px] w-auto object-contain"
-                    />
+                    />}
                   </div>
                   <div className="flex gap-3">
                     <Button variant="outline" className="flex-1" onClick={resetScanner}>
                       <Camera className="h-4 w-4 mr-2" />
-                      Tirar outra foto
+                      {previewFile && isFaturaPdf(previewFile) ? 'Escolher outro ficheiro' : 'Tirar outra foto'}
                     </Button>
                     <Button className="flex-1" onClick={handleConfirmPhoto}>
                       <Upload className="h-4 w-4 mr-2" />
